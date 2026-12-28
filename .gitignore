@@ -1,0 +1,5 @@
+.libs/
+mod_htaccess_cache.la
+mod_htaccess_cache.lo
+mod_htaccess_cache.o
+mod_htaccess_cache.slo
