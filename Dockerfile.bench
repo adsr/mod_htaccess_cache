@@ -1,0 +1,89 @@
+FROM debian:trixie-slim
+
+ARG HTTPD_REF=refs/pull/1399/head
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends autoconf automake \
+        build-essential ca-certificates git libapr1-dev libaprutil1-dev \
+        libpcre2-dev libtool-bin
+
+WORKDIR /src/httpd
+RUN git init -q \
+    && git fetch -q --depth 1 https://github.com/apache/httpd $HTTPD_REF \
+    && git checkout -q FETCH_HEAD \
+    && git log -1 --oneline
+RUN ./buildconf --with-apr=apr-1-config \
+    && ./configure --prefix=/httpd --with-mpm=prefork \
+        --enable-modules=none \
+        --enable-mods-shared="unixd authz_core headers rewrite" \
+    && make -j"$(nproc)" \
+    && make install
+
+WORKDIR /src/mod_htaccess_cache
+RUN --mount=type=bind,target=.,rw APXS=/httpd/bin/apxs make clean install
+
+WORKDIR /bench
+RUN mkdir htdocs && echo ok >htdocs/index.txt
+
+COPY <<'EOF' gen.sh
+echo 'RewriteEngine On'
+for i in $(seq 500); do
+    echo "RewriteCond %{HTTP_HOST} ^nomatch$i\.example$ [NC]"
+    echo "RewriteRule ^old/$i/(.*)$ /new/$i/\$1 [R=301,L]"
+done
+echo 'Header set X-Htaccess on'
+EOF
+RUN sh gen.sh >htdocs/.htaccess
+
+COPY <<'EOF' httpd.conf
+ServerRoot /httpd
+ServerName localhost
+Listen 127.0.0.1:8080
+User www-data
+Group www-data
+
+LoadModule unixd_module modules/mod_unixd.so
+LoadModule authz_core_module modules/mod_authz_core.so
+LoadModule headers_module modules/mod_headers.so
+LoadModule rewrite_module modules/mod_rewrite.so
+<IfDefine use_htaccess_cache>
+    LoadModule htaccess_cache_module modules/mod_htaccess_cache.so
+</IfDefine>
+
+StartServers 1
+MinSpareServers 1
+MaxSpareServers 1
+MaxRequestWorkers 1
+MaxKeepAliveRequests 0
+
+DocumentRoot /bench/htdocs
+<Directory /bench/htdocs>
+    Require all granted
+    AllowOverride All
+</Directory>
+EOF
+
+COPY <<'EOF' bench.sh
+set -eu
+
+url=http://127.0.0.1:8080/index.txt
+
+bench() {
+    name=$1
+    shift
+    /httpd/bin/httpd -f /bench/httpd.conf "$@" -k start
+    sleep 1
+    for run in 1 2 3; do
+        printf '%-14s  run %s  ' "$name" "$run"
+        /httpd/bin/ab -q -k -t 5 -n 1000000 -c 1 $url >ab.txt
+        grep -E '^(Requests per|Non-2xx)' ab.txt
+    done
+    /httpd/bin/httpd -f /bench/httpd.conf "$@" -k stop
+    sleep 1
+}
+
+bench 'without module'
+bench 'with module' -D use_htaccess_cache
+EOF
+
+CMD ["sh", "bench.sh"]
